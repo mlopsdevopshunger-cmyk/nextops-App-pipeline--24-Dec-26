@@ -1,3 +1,3 @@
-variable "rg_name" {
+variable "subnets" {
   type = map(any)
 }

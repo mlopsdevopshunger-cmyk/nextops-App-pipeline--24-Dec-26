@@ -1,3 +1,3 @@
-variable "rg_name" {
+variable "vms" {
   type = map(any)
 }

@@ -1,3 +1,3 @@
-variable "rg_name" {
+variable "virtual_networks" {
   type = map(any)
 }

@@ -1,6 +1,8 @@
-resource "azurerm_resource_group" "rgs" {
-  for_each = var.rg_name
+resource "azurerm_virtual_network" "virtual_networks" {
+  for_each = var.virtual_networks
 
-  name          =each.value.rg_namm
-  location      =each.value.rg_location
+  name                = each.value.vnet_name
+  location            = each.value.vnet_location
+  resource_group_name = each.value.rg_name
+  address_space       = each.value.vnet_address
 }
