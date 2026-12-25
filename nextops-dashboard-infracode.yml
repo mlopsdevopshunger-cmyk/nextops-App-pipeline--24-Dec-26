@@ -1,0 +1,258 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: environment
+    displayName: Environment
+    type: string
+    default: dev
+    values:
+      - dev
+      - QA
+      - prod
+
+  - name: azureServiceConnection
+    displayName: Azure service connection
+    type: string
+    default: "sc-nextop-azure"
+
+  - name: runApply
+    displayName: Apply Terraform plan
+    type: boolean
+    default: false
+
+variables:
+  - name: terraformVersion
+    value: "1.9.8"
+
+  - name: environmentDirectory
+    value: "$(Build.SourcesDirectory)/environments/${{ parameters.environment }}"
+
+  - ${{ if eq(parameters.environment, 'dev') }}:
+      - name: tfvarsFile
+        value: "terraform.tfvars"
+
+  - ${{ else }}:
+      - name: tfvarsFile
+        value: "terrafform.tfvars"
+
+stages:
+  - stage: Security
+    displayName: "Security and formatting checks"
+    jobs:
+      - job: Scan
+        displayName: "Terraform security scans"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          - bash: terraform fmt -check -recursive
+            displayName: "Terraform format check"
+            workingDirectory: "$(Build.SourcesDirectory)"
+
+          - bash: |
+              set -euo pipefail
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/src" \
+                aquasec/tfsec:v1.28.11 \
+                /src --no-color
+            displayName: "tfsec scan"
+
+          - bash: |
+              set -euo pipefail
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/src" \
+                bridgecrew/checkov:3.2.353 \
+                --directory /src \
+                --framework terraform \
+                --quiet
+            displayName: "Checkov scan"
+
+          - bash: |
+              set -euo pipefail
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/src" \
+                zricethezav/gitleaks:v8.24.2 \
+                detect --source=/src --redact --no-banner
+            displayName: "Gitleaks secret scan"
+
+  - stage: Terraform_Init
+    displayName: "Terraform init"
+    dependsOn: Security
+    jobs:
+      - job: Init
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          - task: AzureCLI@2
+            displayName: "Authenticate and initialize backend"
+            inputs:
+              azureSubscription: "${{ parameters.azureServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+
+                export ARM_CLIENT_ID="${servicePrincipalId:?Missing service principal ID}"
+                export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+
+                if [ -n "${servicePrincipalKey:-}" ]; then
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                elif [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  echo "Azure service connection must provide a secret or workload identity token." >&2
+                  exit 1
+                fi
+
+                cd "$TERRAFORM_DIR"
+                terraform init -input=false -backend-config="use_azuread_auth=true"
+            env:
+              TERRAFORM_DIR: "$(environmentDirectory)"
+
+  - stage: Terraform_Plan
+    displayName: "Terraform plan"
+    dependsOn: Terraform_Init
+    jobs:
+      - job: Plan
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          - task: AzureCLI@2
+            displayName: "Initialize, validate, and create plan"
+            inputs:
+              azureSubscription: "${{ parameters.azureServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+
+                export ARM_CLIENT_ID="${servicePrincipalId:?Missing service principal ID}"
+                export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+
+                if [ -n "${servicePrincipalKey:-}" ]; then
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                elif [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  echo "Azure service connection must provide a secret or workload identity token." >&2
+                  exit 1
+                fi
+
+                cd "$TERRAFORM_DIR"
+
+                if [ ! -f "$TFVARS_FILE" ]; then
+                  echo "Could not find tfvars file: $TFVARS_FILE" >&2
+                  exit 1
+                fi
+
+                terraform init -input=false -backend-config="use_azuread_auth=true"
+                terraform validate
+
+                mkdir -p "$PLAN_DIR"
+                terraform plan \
+                  -input=false \
+                  -no-color \
+                  -var-file="$TFVARS_FILE" \
+                  -out="$PLAN_DIR/terraform.tfplan"
+            env:
+              TERRAFORM_DIR: "$(environmentDirectory)"
+              TFVARS_FILE: "$(tfvarsFile)"
+              PLAN_DIR: "$(Build.ArtifactStagingDirectory)/tfplan"
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Terraform plan"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/tfplan"
+              artifact: "terraform-plan"
+              publishLocation: "pipeline"
+
+  - stage: Terraform_Apply
+    displayName: "Terraform apply"
+    dependsOn: Terraform_Plan
+    condition: and(succeeded(), ${{ parameters.runApply }}, eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: Apply
+        displayName: "Apply approved plan"
+        environment: "${{ parameters.environment }}"
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download Terraform plan"
+                  inputs:
+                    buildType: current
+                    artifactName: "terraform-plan"
+                    targetPath: "$(Pipeline.Workspace)/terraform-plan"
+
+                - task: TerraformInstaller@1
+                  inputs:
+                    terraformVersion: "$(terraformVersion)"
+
+                - task: AzureCLI@2
+                  displayName: "Apply saved Terraform plan"
+                  inputs:
+                    azureSubscription: "${{ parameters.azureServiceConnection }}"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+
+                      export ARM_CLIENT_ID="${servicePrincipalId:?Missing service principal ID}"
+                      export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+
+                      if [ -n "${servicePrincipalKey:-}" ]; then
+                        export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                      elif [ -n "${idToken:-}" ]; then
+                        export ARM_USE_OIDC=true
+                        export ARM_OIDC_TOKEN="$idToken"
+                      else
+                        echo "Azure service connection must provide a secret or workload identity token." >&2
+                        exit 1
+                      fi
+
+                      cd "$TERRAFORM_DIR"
+                      terraform init -input=false -backend-config="use_azuread_auth=true"
+                      terraform apply -input=false "$PLAN_FILE"
+                  env:
+                    TERRAFORM_DIR: "$(environmentDirectory)"
+                    PLAN_FILE: "$(Pipeline.Workspace)/terraform-plan/terraform.tfplan"
