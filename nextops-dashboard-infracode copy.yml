@@ -1,0 +1,339 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: environment
+    displayName: Environment
+    type: string
+    default: dev
+    values:
+      - dev
+      - QA
+      - prod
+
+  - name: azureServiceConnection
+    displayName: Azure service connection
+    type: string
+    default: "sc-nextop-azure"
+
+  - name: runApply
+    displayName: Apply Terraform plan
+    type: boolean
+    default: false
+
+variables:
+  - name: terraformVersion
+    value: "1.9.8"
+
+  - name: environmentDirectory
+    value: "$(Build.SourcesDirectory)/environments/${{ parameters.environment }}"
+
+  - ${{ if eq(parameters.environment, 'dev') }}:
+      - name: tfvarsFile
+        value: "terraform.tfvars"
+
+  - ${{ if ne(parameters.environment, 'dev') }}:
+      - name: tfvarsFile
+        value: "terrafform.tfvars"
+
+stages:
+  - stage: Security
+    displayName: "Security and quality checks"
+    jobs:
+      - job: Scan
+        displayName: "Terraform security scans"
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          # Installs the pinned Terraform CLI via the Terraform Azure DevOps extension.
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          # Check formatting for all Terraform files before security scans.
+          - bash: terraform fmt -check -recursive
+            displayName: "Terraform format check"
+            workingDirectory: "$(Build.SourcesDirectory)"
+
+          # Go is normally present on Microsoft-hosted Ubuntu agents; install it if missing.
+          - bash: |
+              set -euo pipefail
+
+              if ! command -v go >/dev/null 2>&1; then
+                sudo apt-get update
+                sudo apt-get install --no-install-recommends -y golang-go
+              fi
+
+              # Install a pinned TFLint version to keep lint results reproducible.
+              export GOBIN="$(Agent.TempDirectory)/tflint-bin"
+              mkdir -p "$GOBIN"
+              GOBIN="$GOBIN" go install github.com/terraform-linters/tflint@v0.55.1
+              export PATH="$GOBIN:$PATH"
+              tflint --version
+
+              # Generate the Azure ruleset configuration in the temporary build workspace.
+              cat > "$(Build.SourcesDirectory)/.tflint.hcl" <<'EOF'
+              plugin "azurerm" {
+                enabled = true
+                version = "0.33.0"
+                source  = "github.com/terraform-linters/tflint-ruleset-azurerm"
+              }
+              EOF
+
+              cd "$(Build.SourcesDirectory)"
+              tflint --init
+              tflint --recursive
+            displayName: "TFLint with Azure rules"
+
+          # Docker is preinstalled on Microsoft-hosted Ubuntu agents; install it if this agent lacks it.
+          - bash: |
+              set -euo pipefail
+
+              if ! command -v docker >/dev/null 2>&1; then
+                sudo apt-get update
+                sudo apt-get install --no-install-recommends -y docker.io
+              fi
+
+              # Start Docker if installed but not running, then verify it is usable.
+              if ! sudo docker info >/dev/null 2>&1; then
+                sudo systemctl start docker
+              fi
+              sudo docker info >/dev/null
+            displayName: "Prepare Docker for scanner containers"
+
+          # Scan Terraform for security misconfigurations using a pinned tfsec image.
+          - bash: |
+              set -euo pipefail
+              sudo docker run --rm \
+                -v "$(Build.SourcesDirectory):/src" \
+                aquasec/tfsec:v1.28.11 \
+                /src --no-color
+            displayName: "tfsec scan"
+
+          # Checkov provides an additional IaC policy scan; the image version is pinned.
+          - bash: |
+              set -euo pipefail
+              sudo docker run --rm \
+                -v "$(Build.SourcesDirectory):/src" \
+                bridgecrew/checkov:3.2.353 \
+                --directory /src \
+                --framework terraform \
+                --quiet
+            displayName: "Checkov scan"
+
+          # Microsoft Security DevOps installs and runs its IaC analyzers.
+          # IaC is the category; Terrascan and Trivy are the selected tools.
+          - task: MicrosoftSecurityDevOps@1
+            displayName: "Microsoft IaC scan (Terrascan and Trivy)"
+            inputs:
+              categories: "IaC"
+              tools: "terrascan,trivy"
+              break: true
+              publish: true
+              artifactName: "CodeAnalysisLogs"
+
+          # Scan the repository and its history for secrets; redact findings from logs.
+          - bash: |
+              set -euo pipefail
+              sudo docker run --rm \
+                -v "$(Build.SourcesDirectory):/src" \
+                zricethezav/gitleaks:v8.24.2 \
+                detect --source=/src --redact --no-banner
+            displayName: "Gitleaks secret scan"
+
+  - stage: Terraform_Init
+    displayName: "Terraform init"
+    dependsOn: Security
+    jobs:
+      - job: Init
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          # Install the same Terraform version used by the plan and apply stages.
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          # Authenticate with the Azure service connection and initialize remote state.
+          - task: AzureCLI@2
+            displayName: "Authenticate and initialize backend"
+            inputs:
+              azureSubscription: "${{ parameters.azureServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+
+                export ARM_CLIENT_ID="${servicePrincipalId:?Missing service principal ID}"
+                export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+
+                # Support either a service-principal secret or workload identity federation.
+                if [ -n "${servicePrincipalKey:-}" ]; then
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                elif [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  echo "Azure service connection must provide a secret or workload identity token." >&2
+                  exit 1
+                fi
+
+                cd "$TERRAFORM_DIR"
+
+                # Enable Azure AD authentication for the Azure Storage backend.
+                terraform init -input=false -backend-config="use_azuread_auth=true"
+            env:
+              TERRAFORM_DIR: "$(environmentDirectory)"
+
+  - stage: Terraform_Plan
+    displayName: "Terraform plan"
+    dependsOn: Terraform_Init
+    jobs:
+      - job: Plan
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+
+          # Each stage uses a fresh agent, so install Terraform and initialize again.
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          - task: AzureCLI@2
+            displayName: "Initialize, validate, and create plan"
+            inputs:
+              azureSubscription: "${{ parameters.azureServiceConnection }}"
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+
+                export ARM_CLIENT_ID="${servicePrincipalId:?Missing service principal ID}"
+                export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+
+                # Support either a service-principal secret or workload identity federation.
+                if [ -n "${servicePrincipalKey:-}" ]; then
+                  export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                elif [ -n "${idToken:-}" ]; then
+                  export ARM_USE_OIDC=true
+                  export ARM_OIDC_TOKEN="$idToken"
+                else
+                  echo "Azure service connection must provide a secret or workload identity token." >&2
+                  exit 1
+                fi
+
+                cd "$TERRAFORM_DIR"
+
+                if [ ! -f "$TFVARS_FILE" ]; then
+                  echo "Could not find tfvars file: $TFVARS_FILE" >&2
+                  exit 1
+                fi
+
+                terraform init -input=false -backend-config="use_azuread_auth=true"
+                terraform validate
+
+                mkdir -p "$PLAN_DIR"
+
+                # Save the plan so Apply uses exactly the reviewed plan.
+                terraform plan \
+                  -input=false \
+                  -no-color \
+                  -var-file="$TFVARS_FILE" \
+                  -out="$PLAN_DIR/terraform.tfplan"
+            env:
+              TERRAFORM_DIR: "$(environmentDirectory)"
+              TFVARS_FILE: "$(tfvarsFile)"
+              PLAN_DIR: "$(Build.ArtifactStagingDirectory)/tfplan"
+
+          # Plan files may contain sensitive values; restrict pipeline artifact access and retention.
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish Terraform plan"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)/tfplan"
+              artifact: "terraform-plan"
+              publishLocation: "pipeline"
+
+  - stage: Terraform_Apply
+    displayName: "Terraform apply"
+    dependsOn: Terraform_Plan
+
+    # Apply is opt-in and only allowed from main; configure approvals on each Azure DevOps Environment.
+    condition: and(succeeded(), eq('${{ parameters.runApply }}', 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+    jobs:
+      - deployment: Apply
+        displayName: "Apply approved plan"
+        environment: "${{ parameters.environment }}"
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download Terraform plan"
+                  inputs:
+                    buildType: current
+                    artifactName: "terraform-plan"
+                    targetPath: "$(Pipeline.Workspace)/terraform-plan"
+
+                - task: TerraformInstaller@1
+                  displayName: "Install Terraform"
+                  inputs:
+                    terraformVersion: "$(terraformVersion)"
+
+                - task: AzureCLI@2
+                  displayName: "Apply saved Terraform plan"
+                  inputs:
+                    azureSubscription: "${{ parameters.azureServiceConnection }}"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+
+                      export ARM_CLIENT_ID="${servicePrincipalId:?Missing service principal ID}"
+                      export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id --output tsv)"
+
+                      # Support either a service-principal secret or workload identity federation.
+                      if [ -n "${servicePrincipalKey:-}" ]; then
+                        export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                      elif [ -n "${idToken:-}" ]; then
+                        export ARM_USE_OIDC=true
+                        export ARM_OIDC_TOKEN="$idToken"
+                      else
+                        echo "Azure service connection must provide a secret or workload identity token." >&2
+                        exit 1
+                      fi
+
+                      cd "$TERRAFORM_DIR"
+                      terraform init -input=false -backend-config="use_azuread_auth=true"
+
+                      # Apply the saved plan; do not generate a different plan in this stage.
+                      terraform apply -input=false "$PLAN_FILE"
+                  env:
+                    TERRAFORM_DIR: "$(environmentDirectory)"
+                    PLAN_FILE: "$(Pipeline.Workspace)/terraform-plan/terraform.tfplan"

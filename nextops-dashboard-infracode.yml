@@ -39,13 +39,13 @@ variables:
       - name: tfvarsFile
         value: "terraform.tfvars"
 
-  - ${{ else }}:
+  - ${{ if ne(parameters.environment, 'dev') }}:
       - name: tfvarsFile
         value: "terrafform.tfvars"
 
 stages:
   - stage: Security
-    displayName: "Security and formatting checks"
+    displayName: "Security and quality checks"
     jobs:
       - job: Scan
         displayName: "Terraform security scans"
@@ -66,21 +66,38 @@ stages:
 
           - bash: |
               set -euo pipefail
+              go install github.com/terraform-linters/tflint@v0.55.1
+              export PATH="$(go env GOPATH)/bin:$PATH"
+
+              cat > "$(Build.SourcesDirectory)/.tflint.hcl" <<'EOF'
+              plugin "azurerm" {
+                enabled = true
+                version = "0.33.0"
+                source  = "github.com/terraform-linters/tflint-ruleset-azurerm"
+              }
+              EOF
+
+              cd "$(Build.SourcesDirectory)"
+              tflint --init
+              tflint --recursive
+            displayName: "TFLint with Azure rules"
+
+          - bash: |
+              set -euo pipefail
               docker run --rm \
                 -v "$(Build.SourcesDirectory):/src" \
                 aquasec/tfsec:v1.28.11 \
                 /src --no-color
             displayName: "tfsec scan"
 
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v "$(Build.SourcesDirectory):/src" \
-                bridgecrew/checkov:3.2.353 \
-                --directory /src \
-                --framework terraform \
-                --quiet
-            displayName: "Checkov scan"
+          - task: MicrosoftSecurityDevOps@1
+            displayName: "Microsoft IaC security scan"
+            inputs:
+              categories: "IaC"
+              tools: "checkov,terrascan,trivy"
+              break: true
+              publish: true
+              artifactName: "CodeAnalysisLogs"
 
           - bash: |
               set -euo pipefail
@@ -202,7 +219,7 @@ stages:
   - stage: Terraform_Apply
     displayName: "Terraform apply"
     dependsOn: Terraform_Plan
-    condition: and(succeeded(), ${{ parameters.runApply }}, eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    condition: and(succeeded(), eq('${{ parameters.runApply }}', 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
     jobs:
       - deployment: Apply
         displayName: "Apply approved plan"
